@@ -1067,7 +1067,7 @@ const CAFE_ID = getCafeId();
 // Bumped on every deploy — used to detect when a device is running stale JS (e.g. the PWA
 // has been open since before a fix shipped) so it can prompt a reload instead of silently
 // staying out of date until someone thinks to close and reopen the app.
-const APP_VERSION = '2026-11-28-V104-OSHI-FORAM-SPLASH-ANIMATION';
+const APP_VERSION = '2026-12-21-V105-PERF-AND-PARTIAL-OSH-SEND';
 function docRef(key){
   return CAFE_ID
     ? db.collection('cafes').doc(CAFE_ID).collection('data').doc(key)
@@ -1181,7 +1181,7 @@ async function ensurePaidOrdersLoaded(scope){
         mergePaidOrdersIntoState(paid, startNum);
         state.__paidOrdersLoadedSince = key;
         if(!firstResolved){ firstResolved = true; resolve(true); }
-        if(state.role && state.activeTable===null && !state.scheduledOpen && !state.takeawayOpen && !state.viewingOrderId && !isActivelyEditingFormField()) render();
+        if(state.role && state.activeTable===null && !state.scheduledOpen && !state.takeawayOpen && !state.viewingOrderId && !isActivelyEditingFormField()) scheduleRender();
       },err=>{
         console.error('Paid orders realtime error',err);
         if(!firstResolved){ firstResolved = true; resolve(false); }
@@ -2276,9 +2276,32 @@ async function submitCafeSetup(cafeName, adminUser, adminPass){
 let __realtimeUnsubs = [];
 let __watchdogInterval = null;
 let __resubscribeTimer = null;
+let __renderTimer = null;
+let __pendingRender = false;
+let __lastDocJson = Object.create(null);
+
+function scheduleRender(delay){
+  if(document.hidden){
+    __pendingRender = true;
+    return;
+  }
+  if(__renderTimer) return;
+  const wait = (typeof delay === 'number') ? delay : 80;
+  __renderTimer = setTimeout(()=>{
+    __renderTimer = null;
+    __pendingRender = false;
+    if(state.role && state.activeTable===null && !state.scheduledOpen && !state.takeawayOpen && !state.viewingOrderId && !isActivelyEditingFormField()){
+      render();
+    }
+  }, wait);
+}
+
 function teardownRealtimeSync(){
   __realtimeUnsubs.forEach(unsub=>{ try{ unsub(); }catch(e){} });
   __realtimeUnsubs = [];
+  if(__renderTimer){ clearTimeout(__renderTimer); __renderTimer = null; }
+  __pendingRender = false;
+  __lastDocJson = Object.create(null);
   if(state.__paidOrdersUnsub){ try{state.__paidOrdersUnsub();}catch(e){} state.__paidOrdersUnsub=null; }
   if(state.__scheduledOrdersUnsub){ try{state.__scheduledOrdersUnsub();}catch(e){} state.__scheduledOrdersUnsub=null; }
   state.__paidOrdersLoadedSince=null;
@@ -2302,7 +2325,7 @@ function setupRealtimeSync(){
       const parsed=[];
       snap.forEach(d=>{const x=d.data()||{};delete x._migratedAt;parsed.push({...x,id:x.id||d.id});});
       mergeActiveOrdersIntoState(parsed);
-      if(state.activeTable===null && !state.scheduledOpen && !state.takeawayOpen && !state.viewingOrderId && !isActivelyEditingFormField())render();
+      if(state.activeTable===null && !state.scheduledOpen && !state.takeawayOpen && !state.viewingOrderId && !isActivelyEditingFormField()) scheduleRender(60);
     },err=>{
       console.error('Orders realtime error',err);
     });
@@ -2320,7 +2343,13 @@ function setupRealtimeSync(){
     try{
       const unsub=docRef(key).onSnapshot(snap=>{
         if(!state.role||!snap.exists)return;
-        try{state[stateKey]=stateKey==='oshStock' ? normalizeOshStock(JSON.parse(snap.data().value)) : JSON.parse(snap.data().value);if(state.activeTable===null && !state.scheduledOpen && !state.takeawayOpen && !state.viewingOrderId && !isActivelyEditingFormField())render();}catch(e){}
+        try{
+          const raw = snap.data().value;
+          if(raw === __lastDocJson[stateKey]) return;
+          __lastDocJson[stateKey] = raw;
+          state[stateKey]=stateKey==='oshStock' ? normalizeOshStock(JSON.parse(raw)) : JSON.parse(raw);
+          if(state.activeTable===null && !state.scheduledOpen && !state.takeawayOpen && !state.viewingOrderId && !isActivelyEditingFormField()) scheduleRender(90);
+        }catch(e){}
       },err=>{
         console.error('Realtime listener error for',key,err);
       });
@@ -2331,9 +2360,12 @@ function setupRealtimeSync(){
 }
 function startSyncWatchdog(){
   if(__watchdogInterval) clearInterval(__watchdogInterval);
-  // Local-only UI clock refresh every 30s (0 Firestore reads) so queue wait minutes stay accurate
+  // Local-only UI clock refresh every 30s (0 Firestore reads) ONLY for views that show live wait timers
   __watchdogInterval = setInterval(()=>{
-    if(state.role && state.activeTable===null && !state.scheduledOpen && !state.takeawayOpen && !state.viewingOrderId && !isActivelyEditingFormField()){
+    if(document.hidden || !state.role) return;
+    const needsClock = state.role==='chef' || state.role==='oshbar' || (state.role==='cashier' && (state.cashierTab==='main' || state.cashierTab==='orders'));
+    if(!needsClock) return;
+    if(state.activeTable===null && !state.scheduledOpen && !state.takeawayOpen && !state.viewingOrderId && !isActivelyEditingFormField()){
       render();
     }
   }, 30000);
@@ -2482,6 +2514,39 @@ function moveDraftItemSection(fromKey, toExtra){
 function takeawayOshDiscountPct(){ return Math.max(0, Math.min(100, Number(state.settings.takeawayDiscountPct)||0)); }
 // Тахфифи собой танҳо ба ош (категорияи «Ош»), на ба нӯшокӣ, нон, лаълӣ ва ғайра.
 function isOshDiscountItem(item){ return !!item && getItemCategory(item)==='Ош' && !isLaaliName(item.name); }
+function effectiveSentQty(item, order){
+  if(!item) return 0;
+  const total = Math.max(0, Number(item.qty)||0);
+  if(item.sentQty !== undefined && item.sentQty !== null && !Number.isNaN(Number(item.sentQty))){
+    return Math.max(0, Math.min(total, Number(item.sentQty)||0));
+  }
+  return (order && order.sentToKitchen) ? total : 0;
+}
+function unsentOshQtyForItem(item, order){
+  if(!isOshDiscountItem(item)) return 0;
+  return Math.max(0, (Number(item.qty)||0) - effectiveSentQty(item, order));
+}
+function orderUnsentOshSummary(order){
+  if(!order || !Array.isArray(order.items)) return [];
+  const res = [];
+  order.items.forEach(it=>{
+    if(!isOshDiscountItem(it)) return;
+    const total = Math.max(0, Number(it.qty)||0);
+    const sent = effectiveSentQty(it, order);
+    const unsent = Math.max(0, total - sent);
+    if(unsent > 0){
+      res.push({menuId:it.menuId, name:it.name, unit:it.unit||'dona', total, sent, unsent});
+    }
+  });
+  return res;
+}
+function fmtOshAmount(unit, qty){
+  const q = Math.max(0, Number(qty)||0);
+  if(unit==='kg'){
+    return q >= 1000 ? ((Math.round((q/1000)*100)/100) + ' кг') : (Math.round(q) + ' г');
+  }
+  return q + '×';
+}
 // 'own'   = фармоише, ки офитсиант худаш дар сари миз гирифтааст (ранги сурх)
 // 'sched' = фармоиши вақтдор, ки ба миз гузошта шудааст (ранги сабз)
 function orderSourceKind(o){
@@ -2717,9 +2782,15 @@ async function saveTicket(sendFlag, opts){
     const m = menuForKey(mid);
     if(!m){ droppedAny = true; return null; }
     const prev = prevItems.find(p=>p.menuId===mid);
+    const qtyNum = Number(state.draftItems[mid])||0;
+    const prevSent = prev ? effectiveSentQty(prev, order) : 0;
+    const keptSent = Math.min(qtyNum, prevSent);
     return {menuId:mid, name:m.name, price:m.price, unit:m.unit||'dona', category:m.category,
       noService:!!m.noService || !!m.isExtra || isLaaliName(m.name), isExtra:!!m.isExtra, takeawayOsh:!!m.takeawayOsh,
-      qty:state.draftItems[mid], servedQty: prev?(prev.servedQty||0):0};
+      qty:state.draftItems[mid], servedQty: Math.min(qtyNum, prev?(prev.servedQty||0):0),
+      sentQty: keptSent,
+      lastSentBatchQty: prev ? (Number(prev.lastSentBatchQty)||0) : 0,
+      lastSentAt: prev ? (prev.lastSentAt||null) : null};
   }).filter(Boolean);
   if(droppedAny) showToast('Баъзе маҳсулот дигар дар меню нест — аз чек хориҷ шуд');
   if(!items.length && order && state.role==='cashier'){
@@ -2759,11 +2830,38 @@ async function saveTicket(sendFlag, opts){
   const prevSentToKitchen = !isNew && !!order.sentToKitchen;
   const prevOshKg = oshWeightFromItems(prevItems);
   const nextOshKg = oshWeightFromItems(items);
+  let sentBatchSummary = [];
   if(sendFlag){
-    const enteringQueueNow = !prevSentToKitchen || !!order.oshDelivered || !!order.prepared || (nextOshKg > prevOshKg + 0.001);
+    const nowTs = Date.now();
+    let sentAnyOshNow = false;
+    const sendMap = (opts.sendMap && typeof opts.sendMap === 'object') ? opts.sendMap : null;
+    items.forEach(it=>{
+      if(!isOshDiscountItem(it)) return;
+      const totalQ = Math.max(0, Number(it.qty)||0);
+      const prevSentQ = Math.max(0, Math.min(totalQ, Number(it.sentQty)||0));
+      const unsentQ = Math.max(0, totalQ - prevSentQ);
+      if(unsentQ <= 0) return;
+      let sendNow = unsentQ;
+      if(sendMap && Object.prototype.hasOwnProperty.call(sendMap, it.menuId)){
+        const reqVal = Number(sendMap[it.menuId]);
+        if(!Number.isNaN(reqVal) && reqVal > 0){
+          sendNow = Math.min(unsentQ, reqVal);
+        } else if(reqVal === 0){
+          sendNow = 0;
+        }
+      }
+      if(sendNow > 0){
+        it.sentQty = Math.round((prevSentQ + sendNow)*1000)/1000;
+        it.lastSentBatchQty = sendNow;
+        it.lastSentAt = nowTs;
+        sentAnyOshNow = true;
+        sentBatchSummary.push({name:it.name, unit:it.unit||'dona', sentNow:sendNow, remAfter:Math.max(0, totalQ - it.sentQty)});
+      }
+    });
+    const enteringQueueNow = sentAnyOshNow || !prevSentToKitchen || (nextOshKg > prevOshKg + 0.001);
     order.sentToKitchen = true;
     if(enteringQueueNow){
-      order.sentToKitchenAt = Date.now();
+      order.sentToKitchenAt = nowTs;
       order.prepared = false;
       order.oshDelivered = false;
     }
@@ -2788,7 +2886,20 @@ async function saveTicket(sendFlag, opts){
     try{ await logActivity('Кассир чекро тағйир дод: '+orderLabel(order)+' → '+fmtMoney(total)); }catch(e){}
   }
   if(!opts.silent){
-    if(sendFlag) showToast('🍚 Фармоиш ба ошпаз фиристода шуд');
+    if(sendFlag){
+      if(sentBatchSummary.length){
+        const totalRem = sentBatchSummary.reduce((s,b)=>s+b.remAfter,0);
+        const desc = sentBatchSummary.map(b=>fmtOshAmount(b.unit, b.sentNow)).join(' + ');
+        if(totalRem > 0){
+          const remDesc = sentBatchSummary.filter(b=>b.remAfter>0).map(b=>fmtOshAmount(b.unit, b.remAfter)).join(' + ');
+          showToast('🍚 '+desc+' ба ошпаз фиристода шуд · '+remDesc+' кашиданашуда боқӣ');
+        } else {
+          showToast('🍚 '+desc+' ба ошпаз фиристода шуд');
+        }
+      } else {
+        showToast('🍚 Фармоиш ба ошпаз фиристода шуд');
+      }
+    }
     else if(editedByCashier) showToast('✏️ Тағйироти чек сабт шуд');
     else showToast(order.sentToKitchen ? '💾 Тағйироти чек захира шуд' : '💾 Чек захира шуд (ҳанӯз ба ошпаз фиристода нашудааст)');
   }
@@ -4903,16 +5014,21 @@ function renderOrderKitchenCardBadge(order){
   if(!order || order.type==='takeaway' || order.type==='scheduled') return '';
   const hasOshItem = (order.items||[]).some(it=>isOshDiscountItem(it));
   if(!hasOshItem) return '';
+  const unsentList = orderUnsentOshSummary(order);
+  const unsentTxt = unsentList.length ? unsentList.map(u=>fmtOshAmount(u.unit, u.unsent)).join(', ') : '';
   if(!order.sentToKitchen){
-    return `<span class="reserve-detail" style="color:#b45309;font-weight:700;">⏸ Ба ошпаз равон нашудааст</span>`;
+    return `<span class="reserve-detail" style="color:#b45309;font-weight:700;">⏸ Ба ошпаз равон нашудааст${unsentTxt ? ' ('+unsentTxt+')' : ''}</span>`;
   }
   if(order.oshDelivered){
+    if(unsentTxt){
+      return `<span class="reserve-detail" style="color:#b45309;font-weight:700;">⏳ ${unsentTxt} оши кашиданашуда боқӣ</span>`;
+    }
     return `<span class="reserve-detail" style="color:var(--olive);font-weight:700;">✅ Ош бурда шуд</span>`;
   }
   if(order.prepared){
-    return `<span class="reserve-detail" style="color:var(--blue);font-weight:700;">🍲 Ош кашида шуд (Ошбар)</span>`;
+    return `<span class="reserve-detail" style="color:var(--blue);font-weight:700;">🍲 Ош кашида шуд (Ошбар)${unsentTxt ? ' · ⏳ '+unsentTxt+' боқӣ' : ''}</span>`;
   }
-  return `<span class="reserve-detail" style="color:var(--brick);font-weight:700;">👨‍🍳 Дар навбати ошпаз</span>`;
+  return `<span class="reserve-detail" style="color:var(--brick);font-weight:700;">👨‍🍳 Дар навбати ошпаз${unsentTxt ? ' · ⏳ '+unsentTxt+' боқӣ' : ''}</span>`;
 }
 async function toggleOrderPrepared(orderId){
   const order = state.orders.find(o=>o.id===orderId);
@@ -4931,7 +5047,7 @@ async function markOshDelivered(orderId){
   order.oshDeliveredBy = actingUsername() || (state.role==='oshbar'?'Ошбар':'Ошпаз');
   order.prepared = true;
   (order.items||[]).forEach(it=>{
-    if(isOshDiscountItem(it)) it.servedQty = it.qty;
+    if(isOshDiscountItem(it)) it.servedQty = effectiveSentQty(it, order);
   });
   order.updatedAt = Date.now();
   await saveOrderV2(order);
@@ -4953,7 +5069,8 @@ async function markItemServed(orderId, menuId, amount){
   if(!item) return;
   const amt = Math.max(0, Number(amount)||0);
   if(amt<=0) return;
-  const served = Math.min(item.qty, (item.servedQty||0) + amt);
+  const maxServe = isOshDiscountItem(item) ? effectiveSentQty(item, order) : item.qty;
+  const served = Math.min(maxServe, (item.servedQty||0) + amt);
   item.servedQty = served;
   order.updatedAt = Date.now();
   await saveOrderV2(order); // save only this order
@@ -5026,15 +5143,25 @@ function renderChef(){
     const oshItems = (o.items||[]).filter(it=>isOshDiscountItem(it));
     const itemsHtml = oshItems.length ? oshItems.map(it=>{
       const lineClass = 'chef-osh-line';
-      const served = it.servedQty||0;
-      const remaining = Math.max(0, it.qty - served);
-      const servedLabel = it.unit==='kg'
-        ? formatQtyLabel({name:'', unit:'kg', qty:served}).trim()
-        : served+'×';
+      const totalQty = Math.max(0, Number(it.qty)||0);
+      const sentQty = effectiveSentQty(it, o);
+      const unsentQty = Math.max(0, totalQty - sentQty);
+      const served = Math.min(sentQty, Number(it.servedQty)||0);
+      const remaining = Math.max(0, sentQty - served);
+      const fmtVal = (v)=> it.unit==='kg' ? formatQtyLabel({name:'', unit:'kg', qty:v}).trim() : v+'×';
+      const servedLabel = fmtVal(served);
+      const sentLabel = fmtVal(sentQty);
       const totalLabel = formatQtyLabel(it);
+      const unsentLabel = fmtVal(unsentQty);
+      const displayLine = unsentQty > 0
+        ? `🍚 ${escapeHtml(it.name)} — <b>${sentLabel}</b> <span style="font-size:12px;color:#065F46;font-weight:800;">(ҳозир кашидан)</span>`
+        : `🍚 ${totalLabel}`;
       const isExtraPart = isTaKey(it.menuId) || it.isExtra || it.takeawayOsh;
       const extraBadge = isExtraPart ? ` <span style="font-size:11px;color:var(--brick);font-weight:800;">(🥡 иловагӣ / собой)</span>` : '';
-      const progressLine = (!isOshbarView) ? `<div style="font-size:10px;color:${remaining<=0?'var(--olive)':'#9c8f78'};margin:1px 0 4px;">${remaining<=0?'✅ пурра кашида шуд':`${servedLabel||'0'} аз ${totalLabel} кашида шуд · ${it.unit==='kg'?formatQtyLabel({name:'',unit:'kg',qty:remaining}).trim():remaining+'×'} боқӣ`}</div>` : '';
+      const partialNote = unsentQty > 0
+        ? `<div style="font-size:11px;color:#92400E;background:#FFFBEB;border:1px solid #F59E0B;border-radius:7px;padding:3px 8px;margin:3px 0 4px;font-weight:700;">⏳ Аз ҷамъи ${fmtVal(totalQty)}: ${sentLabel} фиристода шуд · ${unsentLabel} ҳоло аз клиент фиристода нашудааст</div>`
+        : '';
+      const progressLine = (!isOshbarView) ? `<div style="font-size:10px;color:${remaining<=0?'var(--olive)':'#9c8f78'};margin:1px 0 4px;">${remaining<=0?'✅ пурра кашида шуд (аз миқдори фиристодашуда)':`${servedLabel||'0'} аз ${sentLabel} кашида шуд · ${fmtVal(remaining)} боқӣ`}</div>` : '';
       const controlHtml = (!isOshbarView && !isPrepared && remaining>0) ? (
         it.unit==='kg' ? `
         <div style="display:flex;align-items:center;gap:6px;margin-bottom:8px;flex-wrap:wrap;">
@@ -5047,7 +5174,7 @@ function renderChef(){
           <button class="btn-ghost" style="padding:5px 10px;font-size:11px;" data-serveqty="${o.id}|${it.menuId}|${remaining}">Ҳама (${remaining}) кашидан</button>
         </div>`
       ) : '';
-      return `<div class="${lineClass}" style="font-size:15px;">🍚 ${formatQtyLabel(it)}${extraBadge}</div>${progressLine}${controlHtml}`;
+      return `<div class="${lineClass}" style="font-size:15px;">${displayLine}${extraBadge}</div>${partialNote}${progressLine}${controlHtml}`;
     }).join('') : `<div class="receipt-empty">холӣ</div>`;
 
     const preparedBanner = isPrepared
@@ -5087,11 +5214,16 @@ function renderChef(){
   const renderDeliveredCard = (o) => {
     const title = orderLabel(o);
     const oshItems = (o.items||[]).filter(it=>isOshDiscountItem(it));
+    const unsent = orderUnsentOshSummary(o);
+    const unsentBadge = unsent.length
+      ? `<div style="font-size:11px;color:#92400E;font-weight:700;margin-top:3px;">⏳ Ҳанӯз кашиданашуда боқӣ: ${unsent.map(u=>fmtOshAmount(u.unit, u.unsent)).join(', ')}</div>`
+      : '';
     return `
-    <div class="receipt-item-row" style="opacity:.75;flex-wrap:wrap;gap:8px;">
+    <div class="receipt-item-row" style="opacity:.82;flex-wrap:wrap;gap:8px;">
       <div>
         <div class="l1">✅ ${escapeHtml(title)} ${o.createdBy ? `· <span style="font-size:12px;color:#64748B;">👤 ${escapeHtml(o.createdBy)}</span>` : ''}</div>
-        <div class="l2">${oshItems.map(i=>formatQtyLabel(i)).join(', ')} ${o.oshDeliveredAt ? `· 🕒 Бурда шуд: ${fmtTime(o.oshDeliveredAt)}` : ''} ${o.oshDeliveredBy ? `(${escapeHtml(o.oshDeliveredBy)})` : ''}</div>
+        <div class="l2">${oshItems.map(i=>{const s=effectiveSentQty(i,o);return s<i.qty?`${escapeHtml(i.name)}: ${fmtOshAmount(i.unit,s)} аз ${fmtOshAmount(i.unit,i.qty)}`:formatQtyLabel(i);}).join(', ')} ${o.oshDeliveredAt ? `· 🕒 Бурда шуд: ${fmtTime(o.oshDeliveredAt)}` : ''} ${o.oshDeliveredBy ? `(${escapeHtml(o.oshDeliveredBy)})` : ''}</div>
+        ${unsentBadge}
       </div>
       <button type="button" class="btn-ghost" style="padding:6px 12px;font-size:12px;" data-undodeliverosh="${o.id}">↩ Бозгашт ба навбат</button>
     </div>`;
@@ -5192,13 +5324,29 @@ function renderTicketOverlay(){
   const currentOrder = activeOrderForTable(state.activeTable);
   const servedInfo = (mid, qty)=>{
     const prevItem = currentOrder ? currentOrder.items.find(p=>p.menuId===mid) : null;
+    const m = menuForKey(mid) || {unit:'dona', name:'', category:''};
+    const isOsh = isOshDiscountItem(m);
     const served = prevItem ? (prevItem.servedQty||0) : 0;
-    if(served<=0) return '';
-    const m = menuForKey(mid) || {unit:'dona'};
-    const remaining = Math.max(0, qty - served);
-    const servedLabel = m.unit==='kg' ? formatQtyLabel({name:'',unit:'kg',qty:served}).trim() : served+'×';
-    const remLabel = m.unit==='kg' ? formatQtyLabel({name:'',unit:'kg',qty:remaining}).trim() : remaining+'×';
-    return `<div style="font-size:10px;color:${remaining<=0?'var(--olive)':'#9c8f78'};margin-top:-2px;">${remaining<=0?'✅ пурра кашида шуд':`${servedLabel} кашида шуд · ${remLabel} боқӣ`}</div>`;
+    const sent = prevItem ? effectiveSentQty(prevItem, currentOrder) : 0;
+    const unsent = Math.max(0, Number(qty||0) - sent);
+    const fmt = (v)=> m.unit==='kg' ? formatQtyLabel({name:'',unit:'kg',qty:v}).trim() : v+'×';
+    const lines = [];
+    if(isOsh){
+      if(sent <= 0){
+        lines.push(`<div style="font-size:10px;color:#b45309;font-weight:700;margin-top:-1px;">⏸ Ҳанӯз ба ошпаз фиристода нашудааст (${fmt(qty)})</div>`);
+      } else if(unsent > 0){
+        lines.push(`<div style="font-size:10px;color:#b45309;font-weight:700;margin-top:-1px;">📤 ${fmt(sent)} фиристода шуд · ⏳ ${fmt(unsent)} кашиданашуда боқӣ</div>`);
+      } else {
+        lines.push(`<div style="font-size:10px;color:var(--olive);font-weight:700;margin-top:-1px;">✅ Пурра ба ошпаз фиристода шуд (${fmt(qty)})</div>`);
+      }
+    }
+    if(served>0){
+      const remaining = Math.max(0, qty - served);
+      const servedLabel = fmt(served);
+      const remLabel = fmt(remaining);
+      lines.push(`<div style="font-size:10px;color:${remaining<=0?'var(--olive)':'#9c8f78'};margin-top:-1px;">${remaining<=0?'✅ пурра кашида шуд':`🍲 ${servedLabel} кашида шуд · ${remLabel} боқӣ`}</div>`);
+    }
+    return lines.join('');
   };
 
   const activeSec = state.ticketSection === 'extra' ? 'extra' : 'main';
@@ -5396,16 +5544,52 @@ function renderTicketOverlay(){
     </div>` : `<div style="padding:8px 20px 0;"><button class="btn-ghost" style="color:var(--brick);border-color:var(--brick);width:100%;" id="cancelOrderBtn">✕ Бекор кардани фармоиш (мизоҷ рад кард)</button></div>`
   ) : '';
   const draftHasOsh = draftItemsList.some(it=>isOshDiscountItem(it));
+  const unsentDraftOsh = editable ? draftKeys.map(k=>{
+    const m = menuForKey(k);
+    if(!m || !isOshDiscountItem(m)) return null;
+    const qty = Math.max(0, Number(state.draftItems[k])||0);
+    const prev = currentOrder ? currentOrder.items.find(p=>p.menuId===k) : null;
+    const sent = prev ? Math.min(qty, effectiveSentQty(prev, currentOrder)) : 0;
+    const unsent = Math.max(0, qty - sent);
+    if(unsent <= 0) return null;
+    return {menuId:k, name:(isTaKey(k) ? (m.name+' (собой)') : m.name), unit:m.unit||'dona', qty, sent, unsent};
+  }).filter(Boolean) : [];
+  const partialSendBoxHtml = (unsentDraftOsh.length) ? `
+    <div style="margin:0 20px 10px;padding:10px 12px;background:#F8FAFC;border:1.5px solid #CBD5E1;border-radius:10px;">
+      <div style="font-size:12px;font-weight:800;color:var(--ink);margin-bottom:6px;">⚖️ Вазни оши фиристодашаванда ба ошпаз:</div>
+      <div style="font-size:11px;color:#64748B;margin-bottom:8px;">Агар мизоҷ қисм-қисм хоҳад (масалан аз 1 кг аввал 600 г), вазни лозимиро интихоб кунед — боқимондааш ҳамчун «кашиданашуда» сабт мемонад.</div>
+      ${unsentDraftOsh.map(u=>{
+        const isKg = u.unit==='kg';
+        const quickPills = isKg
+          ? [200,400,500,600].filter(v=>v<u.unsent).map(v=>`<button type="button" class="btn-ghost" style="padding:3px 7px;font-size:11px;" data-quickbatch="${u.menuId}" data-quickval="${v}">${v} г</button>`).join('')
+          : '';
+        return `
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:6px 0;border-top:1px dashed #E2E8F0;">
+          <div style="font-size:12px;min-width:120px;">
+            <b>${escapeHtml(u.name)}</b>
+            <div style="font-size:10px;color:#92400E;font-weight:700;">⏳ Боқимонда: ${fmtOshAmount(u.unit, u.unsent)}${u.sent>0?` (аз ${fmtOshAmount(u.unit, u.qty)})`:''}</div>
+          </div>
+          <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
+            ${quickPills}
+            <button type="button" class="btn-ghost" style="padding:3px 7px;font-size:11px;" data-quickbatch="${u.menuId}" data-quickval="${u.unsent}">Ҳама (${fmtOshAmount(u.unit, u.unsent)})</button>
+            <input type="number" class="kg-qty-input" id="sendbatch-${u.menuId}" data-sendbatch="${u.menuId}" value="${u.unsent}" min="0" max="${u.unsent}" step="${isKg?50:1}" style="width:68px;padding:4px 6px;border:1.5px solid var(--ink);border-radius:7px;font-family:inherit;font-size:12px;font-weight:700;">
+            <span style="font-size:11px;color:#475569;">${isKg?'г':'дона'}</span>
+          </div>
+        </div>`;
+      }).join('')}
+    </div>` : '';
   const kitchenStatusHtml = (draftHasOsh) ? (
     (!currentOrder || !currentOrder.sentToKitchen)
-      ? `<div style="margin:0 20px 10px;padding:8px 12px;background:#FFFBEB;border:1.5px solid #F59E0B;border-radius:10px;font-size:12px;color:#92400E;font-weight:700;">⏸ Ин чек ҳанӯз ба ошпаз фиристода нашудааст. Агар клиент гуфта бошад «ҳоло ошро накаш», танҳо <b>«💾 Захира»</b>-ро занед; вақте ошро хост, <b>«🍚 Ба ошпаз фиристодан»</b>-ро пахш кунед.</div>`
-      : (currentOrder.oshDelivered
-          ? `<div style="margin:0 20px 10px;padding:8px 12px;background:#ECFDF5;border:1.5px solid #10B981;border-radius:10px;font-size:12px;color:#065F46;font-weight:700;">✅ Оши ин миз бурда шудааст. (Агар оши иловагӣ илова кунед, боз «🍚 Ба ошпаз фиристодан»-ро занед)</div>`
-          : `<div style="margin:0 20px 10px;padding:8px 12px;background:#EFF6FF;border:1.5px solid #BFDBFE;border-radius:10px;font-size:12px;color:var(--blue-dim);font-weight:700;">👨‍🍳 Оши ин миз ба ошпаз фиристода шудааст ва дар навбат аст.</div>`)
+      ? `<div style="margin:0 20px 10px;padding:8px 12px;background:#FFFBEB;border:1.5px solid #F59E0B;border-radius:10px;font-size:12px;color:#92400E;font-weight:700;">⏸ Ин чек ҳанӯз ба ошпаз фиристода нашудааст. Агар клиент гуфта бошад «ҳоло ошро накаш», танҳо <b>«💾 Захира»</b>-ро занед; вақте ошро хост, вазнро интихоб карда <b>«🍚 Ба ошпаз фиристодан»</b>-ро пахш кунед.</div>`
+      : (unsentDraftOsh.length
+          ? `<div style="margin:0 20px 10px;padding:8px 12px;background:#FFFBEB;border:1.5px solid #F59E0B;border-radius:10px;font-size:12px;color:#92400E;font-weight:700;">⏳ Дар ин миз <b>${unsentDraftOsh.map(u=>fmtOshAmount(u.unit, u.unsent)).join(', ')}</b> оши кашиданашуда боқӣ мондааст.</div>`
+          : (currentOrder.oshDelivered
+              ? `<div style="margin:0 20px 10px;padding:8px 12px;background:#ECFDF5;border:1.5px solid #10B981;border-radius:10px;font-size:12px;color:#065F46;font-weight:700;">✅ Оши ин миз бурда шудааст. (Агар оши иловагӣ илова кунед, боз «🍚 Ба ошпаз фиристодан»-ро занед)</div>`
+              : `<div style="margin:0 20px 10px;padding:8px 12px;background:#EFF6FF;border:1.5px solid #BFDBFE;border-radius:10px;font-size:12px;color:var(--blue-dim);font-weight:700;">👨‍🍳 Оши ин миз ба ошпаз фиристода шудааст ва дар навбат аст.</div>`))
   ) : '';
 
   if(mode==='edit'){
-    actions = `${kitchenStatusHtml}<div class="ticket-actions" style="gap:8px;flex-wrap:wrap;">
+    actions = `${kitchenStatusHtml}${partialSendBoxHtml}<div class="ticket-actions" style="gap:8px;flex-wrap:wrap;">
       <button type="button" class="btn-ghost" style="flex:1 1 130px;border:1.5px solid var(--ink);font-weight:700;" id="saveTicketBtn" ${disabled}>💾 Захира</button>
       <button type="button" class="btn-primary" style="flex:1 1 170px;background:var(--olive);" id="sendToKitchenBtn" ${disabled}>🍚 Ба ошпаз фиристодан</button>
     </div>${cancelBlock}`;
@@ -5413,9 +5597,9 @@ function renderTicketOverlay(){
     const dirty = cashierEditing && ticketDraftDirty(currentOrder);
     const editNote = cashierEditing ? `<p style="padding:0 20px;margin:-6px 0 8px;font-size:12px;color:${dirty?'var(--brick)':'#9c8f78'};">${dirty?'✏️ Чек тағйир дода шуд — ҳангоми пардохт худкор сабт мешавад':'✏️ Шумо метавонед маҳсулотро зиёд ё кам кунед'}</p>` : '';
     const saveEditBtn = dirty && draftKeys.length ? `<div style="padding:0 20px 8px;"><button type="button" class="btn-ghost" style="width:100%;" id="cashierSaveEditsBtn">💾 Сабти тағйироти чек</button></div>` : '';
-    const cashierSendKitchenBtn = (draftHasOsh && currentOrder && (!currentOrder.sentToKitchen || dirty)) ? `<div style="padding:0 20px 8px;"><button type="button" class="btn-primary" style="width:100%;background:var(--olive);" id="sendToKitchenBtn">🍚 Ба ошпаз фиристодан</button></div>` : '';
+    const cashierSendKitchenBtn = (draftHasOsh && currentOrder && (!currentOrder.sentToKitchen || dirty || unsentDraftOsh.length>0)) ? `<div style="padding:0 20px 8px;"><button type="button" class="btn-primary" style="width:100%;background:var(--olive);" id="sendToKitchenBtn">🍚 Ба ошпаз фиристодан</button></div>` : '';
     const payBody = draftKeys.length ? renderSplitPaymentForm('paytk', total) : `<p style="text-align:center;color:var(--brick);font-size:13px;">Чек холӣ аст — маҳсулот илова кунед ё фармоишро бекор кунед</p>`;
-    actions = `${kitchenStatusHtml}${editNote}${saveEditBtn}${cashierSendKitchenBtn}<div class="ticket-actions" style="flex-direction:column;align-items:stretch;">${payBody}</div>${cancelBlock}`;
+    actions = `${kitchenStatusHtml}${partialSendBoxHtml}${editNote}${saveEditBtn}${cashierSendKitchenBtn}<div class="ticket-actions" style="flex-direction:column;align-items:stretch;">${payBody}</div>${cancelBlock}`;
   } else {
     actions = `${kitchenStatusHtml}${cancelBlock}`;
   }
@@ -5594,12 +5778,28 @@ function attachTicketEvents(){
       const existingOrd = activeOrderForTable(state.activeTable);
       await saveTicket(false, (existingOrd && state.role!=='waiter') ? {cashierEdit:true} : {});
     });
+    document.querySelectorAll('[data-quickbatch]').forEach(btn=>{
+      btn.addEventListener('click', ()=>{
+        const mid = btn.dataset.quickbatch;
+        const val = btn.dataset.quickval;
+        const inp = document.getElementById('sendbatch-'+mid);
+        if(inp) inp.value = val;
+      });
+    });
     const sendToKitchenBtn = document.getElementById('sendToKitchenBtn');
     if(sendToKitchenBtn) sendToKitchenBtn.addEventListener('click', async e=>{
       e.preventDefault();
       e.stopPropagation();
+      const sendMap = {};
+      document.querySelectorAll('#ticketOverlay [data-sendbatch]').forEach(inp=>{
+        const mid = inp.dataset.sendbatch;
+        const val = Math.max(0, Number(inp.value)||0);
+        sendMap[mid] = val;
+      });
       const existingOrd = activeOrderForTable(state.activeTable);
-      await saveTicket(true, (existingOrd && state.role!=='waiter') ? {cashierEdit:true} : {});
+      const opts = (existingOrd && state.role!=='waiter') ? {cashierEdit:true} : {};
+      if(Object.keys(sendMap).length) opts.sendMap = sendMap;
+      await saveTicket(true, opts);
     });
   }
   if(mode==='pay'){
@@ -7837,6 +8037,7 @@ document.addEventListener('visibilitychange', ()=>{
   // onSnapshot listeners reconnect automatically; a full re-read is not needed
   // and was causing a surge of reads every time the phone screen was unlocked.
   if(document.visibilityState==='visible' && state.role && state.loaded && !state.loadError && !state.needsSetup){
+    __pendingRender = false;
     render();
   }
 });

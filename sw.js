@@ -1,4 +1,4 @@
-const CACHE_NAME = 'oshi-foram-2026-11-28-V104-OSHI-FORAM-SPLASH-ANIMATION';
+const CACHE_NAME = 'oshi-foram-2026-12-21-V105-PERF-AND-PARTIAL-OSH-SEND';
 const CORE_ASSETS = [
   './',
   './index.html',
